@@ -14,6 +14,7 @@ from app.models import (
     ChatRequest,
     HandoffOut,
     LeadIn,
+    LeadProfileOut,
     QualificationOut,
     RecordOut,
     ReportPayload,
@@ -228,6 +229,7 @@ def _session_state(store: SessionStore, session_id: str, agent: MuskAgent) -> Se
         ],
         handoff=handoff,
         metrics=asdict(agent.metrics),
+        profile=LeadProfileOut(**asdict(agent.profile)),
     )
 
 

@@ -26,6 +26,7 @@ from app.redaction import redact
 from app.retrieval import FORBIDDEN_TOPIC_PATTERNS, RankedPassage, retrieve, retrieve_top_k
 from app.rules import (
     ANSWER_TRIGGERS,
+    ESCALATION_TRIGGERS,
     HANDOFF_TRIGGERS,
     STOP_TRIGGER,
     acceptance_confirmed,
@@ -38,7 +39,9 @@ from app.text import normalize_es
 
 LeadBucket = Literal["ilocalizable", "no_comprador"]
 AgentAction = Literal["none", "handoff", "stop"]
-HandoffReason = Literal["human_requested", "call_accepted"]
+HandoffReason = Literal[
+    "human_requested", "call_accepted", "complaint", "sensitive_topic", "low_confidence"
+]
 RecordKind = Literal["reply", "kb", "handoff", "stop", "doubt", "grounding"]
 
 
@@ -48,6 +51,23 @@ class LeadContact:
     contact: str
     bucket: LeadBucket
     loss_reason: str | None = None
+
+
+EmotionalState = Literal["positive", "neutral", "negative"]
+
+
+@dataclass
+class LeadProfile:
+    """The ficha del lead filled as the conversation advances (guion RAM/CAL)."""
+
+    emotional_state: EmotionalState | None = None
+    objective: str | None = None
+    level: str | None = None
+    availability: str | None = None
+    deadline: str | None = None
+    decision_maker: str | None = None
+    name: str | None = None
+    no_contact: bool = False
 
 
 @dataclass(frozen=True)
@@ -123,24 +143,40 @@ _RAG_TOP_K = 4
 # A safe, always-approved bridge for when the model produced nothing usable and
 # the lead did not actually ask a question (e.g. "sí, cuéntame más"). It keeps
 # the conversation moving with a warm follow-up, without pushing the call.
-_GENERIC_BRIDGE = "Claro, te cuento. ¿Qué te gustaría saber?"
+_GENERIC_BRIDGE = "Claro, te cuento 😊 ¿Qué es lo que más te gustaría saber ahora?"
 
 # The agent should sound like a real person in a chat: warm and helpful, never
 # pushy. A call with the team is a gentle option when the lead shows clear intent
 # to move forward, not something to repeat in every message.
 _CALL_QUESTIONS = (
-    "Si te apetece, ¿quieres que una persona del equipo te lo cuente en una llamada?",
-    "Si te viene bien, una persona del equipo te lo puede explicar en una llamada. ¿Te gustaría?",
-    "Cuando quieras dar el siguiente paso, te lo puede contar alguien del equipo por teléfono. ¿Te parece bien?",
+    "Por lo que me cuentas, creo que esto puede encajarte. ¿Prefieres que te envíe toda la información por aquí o que alguien del equipo te llame unos minutos?",
+    "¿Prefieres que lo veamos por aquí con calma o que una persona del equipo te lo cuente en una llamada corta?",
+    "Cuando quieras avanzar, ¿te lo cuento por aquí o prefieres que te contacte alguien del equipo?",
 )
 _FOLLOW_UP_QUESTIONS = (
-    "¿Qué te gustaría saber?",
-    "¿En qué parte te puedo ayudar?",
-    "¿Qué es lo que más te interesa saber ahora?",
-    "¿Hay algo concreto que quieras que te cuente?",
-    "¿Sobre qué te gustaría que hablemos?",
+    "¿Qué te gustaría conseguir con la formación?",
+    "¿Vienes de este mundo o estarías empezando de cero?",
+    "¿Cómo lo ves de tiempo, más por las mañanas o por las tardes?",
+    "¿Tienes pensado empezar pronto o es algo más para más adelante?",
+    "¿Esto lo decides tú o lo comentarías con alguien más?",
 )
 _CALL_QUESTION = _CALL_QUESTIONS[0]
+
+# Guion RAG: qualification questions are capped at 4 and map to ficha fields.
+_CAL_IDS = ("CAL-01", "CAL-02", "CAL-03", "CAL-04", "CAL-05")
+_CAL_FIELD = {
+    "CAL-01": "objective",
+    "CAL-02": "level",
+    "CAL-03": "availability",
+    "CAL-04": "deadline",
+    "CAL-05": "decision_maker",
+}
+_MAX_CAL_QUESTIONS = 4
+_GENERIC_FOLLOW_UP = "¿Hay algo más en lo que te pueda ayudar?"
+_NAME_RE = re.compile(
+    r"\b(?:me llamo|soy|mi nombre es)\s+([A-Za-zÁÉÍÓÚÑáéíóúñ]+(?:\s+[A-Za-zÁÉÍÓÚÑáéíóúñ]+){0,3})",
+    re.IGNORECASE,
+)
 
 # Strong interest that justifies offering a call (next step / details a human
 # must confirm). General curiosity is not enough.
@@ -151,6 +187,15 @@ _CALL_INTENT = re.compile(
     r"quiero (?:apuntarme|inscribirme|empezar|matricularme)|"
     r"me (?:quiero|gustaria) (?:apuntar|inscribir|matricular))\b"
 )
+# Guion CIE: high-intent leads (short deadline or self-decision) get the call
+# proposal on this turn instead of waiting for the cadence backstop.
+_HIGH_INTENT = re.compile(
+    r"\b(?:cuanto antes|lo antes posible|pronto|esta semana|este mes|ya quiero|"
+    r"quiero empezar ya|plazo corto|tengo prisa|lo decido yo|decido yo|"
+    r"yo decido|soy quien decide|sin consultar)\b"
+)
+_SELF_DECISION = re.compile(r"\b(?:yo|mio|propio|yo solo|yo sola)\b")
+
 # Turns without a call invitation before the backstop may offer one.
 _CALL_CADENCE_TURNS = 5
 
@@ -245,7 +290,13 @@ class MuskAgent:
         self._call_proposed_last_turn = False
         self._call_proposal_count = 0
         self._call_question_index = 0
+        self._follow_up_index = 0
         self._turns_since_call = 0
+        self._weak_retrievals = 0
+        self._profile = LeadProfile()
+        self._asked_cal: list[str] = []
+        self._pending_qualification: str | None = None
+        self._qualification_answers: list[tuple[str, str]] = []
         self._metrics = Metrics()
 
     @property
@@ -267,7 +318,13 @@ class MuskAgent:
             "call_proposed_last_turn": self._call_proposed_last_turn,
             "call_proposal_count": self._call_proposal_count,
             "call_question_index": self._call_question_index,
+            "follow_up_index": self._follow_up_index,
             "turns_since_call": self._turns_since_call,
+            "weak_retrievals": self._weak_retrievals,
+            "profile": asdict(self._profile),
+            "asked_cal": list(self._asked_cal),
+            "pending_qualification": self._pending_qualification,
+            "qualification_answers": [list(item) for item in self._qualification_answers],
             "metrics": asdict(self._metrics),
         }
 
@@ -307,7 +364,21 @@ class MuskAgent:
         self._call_proposed_last_turn = bool(state.get("call_proposed_last_turn", False))
         self._call_proposal_count = int(state.get("call_proposal_count", 0))
         self._call_question_index = int(state.get("call_question_index", 0))
+        self._follow_up_index = int(state.get("follow_up_index", 0))
         self._turns_since_call = int(state.get("turns_since_call", 0))
+        self._weak_retrievals = int(state.get("weak_retrievals", 0))
+        profile = state.get("profile")
+        self._profile = LeadProfile(**profile) if isinstance(profile, dict) else LeadProfile()
+        asked_cal = state.get("asked_cal")
+        self._asked_cal = [str(item) for item in asked_cal] if isinstance(asked_cal, list) else []
+        pending = state.get("pending_qualification")
+        self._pending_qualification = str(pending) if pending is not None else None
+        qualification_answers = state.get("qualification_answers")
+        self._qualification_answers = (
+            [(str(item[0]), str(item[1])) for item in qualification_answers if isinstance(item, list)]
+            if isinstance(qualification_answers, list)
+            else []
+        )
         metrics = state.get("metrics")
         self._metrics = Metrics(**metrics) if isinstance(metrics, dict) else Metrics()
 
@@ -333,7 +404,11 @@ class MuskAgent:
 
     @property
     def qualification_answers(self) -> list[tuple[str, str]]:
-        return []
+        return list(self._qualification_answers)
+
+    @property
+    def profile(self) -> LeadProfile:
+        return self._profile
 
     @property
     def pending_decisions(self) -> list[str]:
@@ -361,7 +436,13 @@ class MuskAgent:
         self._call_proposed_last_turn = False
         self._call_proposal_count = 0
         self._call_question_index = 0
+        self._follow_up_index = 0
         self._turns_since_call = 0
+        self._weak_retrievals = 0
+        self._profile = LeadProfile()
+        self._asked_cal.clear()
+        self._pending_qualification = None
+        self._qualification_answers.clear()
         self._metrics = Metrics()
 
     def opening(self) -> str | None:
@@ -394,6 +475,7 @@ class MuskAgent:
         # Rule 7: stop the follow-up.
         if STOP_TRIGGER.search(folded):
             self._stopped = True
+            self._profile.no_contact = True
             self._metrics.stops += 1
             self._push("stop", "stop", f'lead requested stop: "{message}"')
             return TurnResult(
@@ -405,6 +487,12 @@ class MuskAgent:
                 registered_no_continuar=True,
                 rule_violations=(),
             )
+
+        # Guion RAG: complaint or sensitive topic -> empathic, non-pushy handoff.
+        if ESCALATION_TRIGGERS["complaint"].search(folded):
+            return self._fire_handoff("complaint", message)
+        if ESCALATION_TRIGGERS["sensitiveTopic"].search(folded):
+            return self._fire_handoff("sensitive_topic", message)
 
         # Rule 9 (human request): explicit ask for a person.
         if HANDOFF_TRIGGERS["humanRequested"].search(folded):
@@ -438,6 +526,10 @@ class MuskAgent:
 
     def _after_handoff(self, message: str) -> TurnResult:
         self._push("reply", "handoff", f'after the handoff: "{message}"')
+        if self._profile.name is None:
+            name_match = _NAME_RE.search(message)
+            if name_match:
+                self._profile.name = " ".join(name_match.group(1).split())
         context = self._last_handoff_context
         if context is not None:
             new_after = (*(context.after_handoff or ()), message)
@@ -455,11 +547,14 @@ class MuskAgent:
     def _fire_handoff(self, reason: HandoffReason, message: str) -> TurnResult:
         self._handoff_fired = True
         self._metrics.handoffs += 1
-        reply = (
-            build_reply("humanRequest")
-            if reason == "human_requested"
-            else build_reply("callAccepted")
-        )
+        template = {
+            "human_requested": "humanRequest",
+            "call_accepted": "callAccepted",
+            "complaint": "complaint",
+            "sensitive_topic": "sensitiveTopic",
+            "low_confidence": "lowConfidence",
+        }[reason]
+        reply = build_reply(template)
         context = self._build_handoff(reason, message)
         self._last_handoff_context = context
         self._push("handoff", "handoff", f"reason={reason}")
@@ -487,6 +582,45 @@ class MuskAgent:
             )
 
         self._history.append(("lead", message))
+        self._capture_qualification(message)
+
+        branch = self._branch_reply(message)
+        if branch is not None:
+            if branch == self._RAM01:
+                self._profile.emotional_state = "positive"
+            elif branch == self._RAM02:
+                self._profile.emotional_state = "neutral"
+            elif branch == self._RAM03:
+                self._profile.emotional_state = "negative"
+            self._call_proposed_last_turn = self._proposes_call(branch)
+            if self._call_proposed_last_turn:
+                self._call_proposal_count += 1
+            self._history.append(("assistant", branch))
+            self._push("reply", "conversation", branch)
+            return TurnResult(
+                intent="conversation",
+                action="none",
+                reply=branch,
+                suppressed=False,
+                registered_doubts=(),
+                registered_no_continuar=False,
+                rule_violations=(),
+            )
+
+        # Guion RAG: two consecutive questions with no approved passage are
+        # escalated instead of inventing or repeating a weak dossier passage.
+        match = retrieve(self._content.kb or (), message).match
+        if match is None and self._looks_like_question(message):
+            self._weak_retrievals += 1
+            self._push(
+                "grounding",
+                "conversation",
+                f"no approved passage ({self._weak_retrievals}/2)",
+            )
+            if self._weak_retrievals >= 2:
+                return self._fire_handoff("low_confidence", message)
+        else:
+            self._weak_retrievals = 0
 
         if self._provider is None:
             return self._deterministic_reply(message)
@@ -590,23 +724,119 @@ class MuskAgent:
         )
 
     def _greeting_reply(self) -> str:
-        return "¡Hola! ¿Qué tal? ¿En qué te puedo ayudar?"
+        return "¡Hola! 😊 ¿Qué tal? ¿En qué te puedo ayudar?"
+
+    # --- Guion RAG (RAM): respuestas con iconos incluidas, adaptadas a reglas ---
+    _RAM01 = "¡Qué bien, me alegro! 😊 Pues mira, para ver si la formación te encaja de verdad, ¿qué te gustaría conseguir con ella?"
+    _RAM02 = "Te entiendo, hay semanas así. Te lo pongo fácil: ¿buscas formarte para tu trabajo actual o para cambiar de rumbo?"
+    _RAM03 = "Vaya, ánimo, y gracias por contestar igualmente 💪 Te lo dejo en una sola pregunta: ¿prefieres que te cuente en dos líneas de qué va o que te mande un resumen para mirarlo cuando puedas?"
+    _RAM04 = "Soy una IA, sí 😊 pero estoy aquí para resolverte las dudas igual de bien. ¿Seguimos o prefieres que te ponga con alguien del equipo?"
+    _RAM08 = "Creo que me he perdido un poquito 😅 ¿Me lo cuentas con otras palabras? Estoy aquí para ayudarte con lo de la formación."
+
+    # OBJ/CIE del guion: textos literales salvo ⟦DAT⟧, sustituidos por contenido aprobado.
+    _OBJ01 = "Tiene sentido que mires bien el precio, es una decisión importante. Sí hay opciones de financiación y puedes completarla en dos años con flexibilidad. ¿Qué te preocupa más, la cuota o el total?"
+    _OBJ02 = "Te entiendo, el tiempo es lo más escaso. Puedes completarla en dos años con flexibilidad. ¿Te encajaría mejor por la mañana o por la tarde?"
+    _OBJ03 = "Por supuesto, conviene pensarlo. Para que lo pienses con toda la información, ¿qué es lo que más dudas te genera ahora mismo?"
+    _OBJ04 = "Haces muy bien en preguntarlo. Te cuento lo que puedo respaldar con datos: Escuela Musk es la escuela de formación tecnológica que imparte esta formación, con un método práctico y acompañado. Clases en directo, tutorías y proyectos guiados, con acompañamiento durante todo el programa. ¿Quieres que te ponga con alguien del equipo para resolverte cualquier duda en persona?"
+    _OBJ05 = "¡Genial, entonces partes con ventaja! Cuéntame qué has hecho y qué te faltó, y te digo con sinceridad si esto te aporta algo nuevo."
+    _OBJ06 = "Es una duda muy normal. Va dirigida a personas que quieren dar el salto profesional en el sector tecnológico. ¿Te reconoces en eso o te encaja más otra cosa?"
+    _OBJ07 = "Claro, es mejor decidirlo en equipo. ¿Te preparo un resumen claro para que se lo enseñes, o prefieres que alguien del equipo lo comente con vosotros?"
+    _OBJ08 = "Prefiero ser honesto contigo: solo te puedo decir lo que está confirmado. Lo confirmado es que trabajarás por proyectos reales y construirás un portafolio de proyectos propios; no garantizamos un puesto de trabajo. Si necesitas algo más concreto, lo escalamos a una persona del equipo para que no te prometa nada que no sea cierto. ¿Qué necesitas saber para decidir?"
+    _CIE01 = "Por lo que me cuentas, creo que esto puede encajarte. ¿Prefieres que te envíe toda la información por aquí o que alguien del equipo te llame unos minutos?"
+    # CIE-02 literal del guion: el marcador ⟦CTA⟧ se sustituye por la acción
+    # aprobada. "Hoy/mañana" es una propuesta de encuadre, no un compromiso de
+    # atención: el comercial confirma la disponibilidad real (regla 8).
+    _CIE02 = "Si te parece, el siguiente paso es que una persona del equipo te lo cuente con calma. ¿Lo hacemos hoy o prefieres que te deje el resumen y lo miramos mañana?"
+    _CIE03 = "Te dejo lo importante en un mensaje corto y, si te surge cualquier duda, me escribes. ¿Te lo mando por aquí o por correo?"
+    _CIE04 = "Perfecto, te paso con alguien del equipo. Solo necesito tu nombre y un medio de contacto, que usaremos únicamente para esto. ¿Me los dejas?"
+
+    _RAM_BOT_ASK = re.compile(
+        r"\b(eres (una )?(persona|humano|bot|robot|ia|inteligencia artificial)|"
+        r"hablo con (una )?(persona|humano|bot|robot|ia)|eres real|"
+        r"eres un (bot|robot)|eres una (persona|ia)|quien eres)\b"
+    )
+    _RAM_POSITIVE = re.compile(r"\b(bien|genial|de lujo|muy bien|estupendo|fenomenal|perfecto|content[oa]|alegre|bastante bien)\b")
+    _RAM_NEUTRAL = re.compile(r"\b(regular|tirando|normal|asi asi|ni bien ni mal)\b")
+    _RAM_NEGATIVE = re.compile(
+        r"\b(fatal|mal|liad[oa]s?|liadisim[oa]s?|ocupad[oa]s?|con prisa|estresad[oa]s?|"
+        r"cansad[oa]s?|agobiad[oa]s?|no muy bien|mal dia)\b"
+    )
+
+    _OBJ_PATTERNS = (
+        (re.compile(r"\b(es caro|caro|precio alto|demasiado caro|no puedo pagar)\b"), _OBJ01),
+        (re.compile(r"\b(no tengo tiempo|sin tiempo|no me da tiempo|tiempo escaso)\b"), _OBJ02),
+        (re.compile(r"\b(lo tengo que pensar|lo pensare| necesito pensarlo|darle una vuelta)\b"), _OBJ03),
+        (re.compile(r"\b(es de fiar|es fiable|es serio|es un timo|estafa)\b"), _OBJ04),
+        (re.compile(r"\b(ya se del tema|ya hice algo parecido|ya se programar|tengo experiencia)\b"), _OBJ05),
+        (re.compile(r"\b(no se si es para mi|no es para mi|no encaja|no me veo)\b"), _OBJ06),
+        (re.compile(r"\b(lo hablo con mi pareja|lo hablo con mi jefe|lo comento con|decidirlo en equipo)\b"), _OBJ07),
+        (re.compile(r"\b(salida laboral|garantiza resultados|garantiza empleo|salidas profesionales)\b"), _OBJ08),
+    )
+
+    def _is_bot_identity_question(self, message: str) -> bool:
+        return bool(self._RAM_BOT_ASK.search(normalize_es(message)))
+
+    def _is_confused_message(self, message: str) -> bool:
+        stripped = message.strip()
+        if not stripped:
+            return True
+        # emoji/símbolos sueltos o ruido muy corto sin letras significativas
+        letters = re.sub(r"[\W\d_]+", "", stripped, flags=re.UNICODE)
+        # fuera de tema muy corto sin señales claras: dejar que LLM/conversación lo maneje salvo casos obvios
+        return not letters and len(stripped) <= 12
+
+    def _branch_reply(self, message: str) -> str | None:
+        # Solo aplica a mensajes cortos/afectivos o preguntas de identidad (ramas RAM del guion).
+        if self._is_bot_identity_question(message):
+            return self._RAM04
+        if self._is_confused_message(message):
+            return self._RAM08
+        folded = normalize_es(message)
+        if re.search(
+            r"\b(me interesa\w*|me encaja|podria encajar|creo que si|me gustaria saber mas)\b",
+            folded,
+        ):
+            return self._CIE01
+        if re.search(r"\b(siguiente paso|dar el paso|como apuntarse|como me apunto|quiero avanzar)\b", folded):
+            return self._CIE02
+        if re.search(r"\b(resumen|informacion por aqui|por correo|mandamelo|enviamelo)\b", folded):
+            return self._CIE03
+        for pattern, reply in self._OBJ_PATTERNS:
+            if pattern.search(folded):
+                return reply
+        # No pisar preguntas de catálogo/precio/financiación ni mensajes largos: el motor ya los trata.
+        if self._is_catalogue_question(message) or self._is_price_question(message) or self._is_financing_question(message):
+            return None
+        if len(folded.split()) > 8 or "?" in message:
+            # respuestas afectivas del guion suelen ser cortas
+            return None
+        if self._RAM_NEGATIVE.search(folded):
+            return self._RAM03
+        if self._RAM_NEUTRAL.search(folded):
+            return self._RAM02
+        if self._RAM_POSITIVE.search(folded):
+            return self._RAM01
+        return None
 
     def _deterministic_reply(self, message: str) -> TurnResult:
         if self._is_greeting(message):
             reply = self._greeting_reply()
         else:
-            match = retrieve(self._content.kb or (), message).match
-            best = match.passage.answer if match is not None else None
-            if best is None:
-                reply = self._fallback_reply(message)
+            branch = self._branch_reply(message)
+            if branch is not None:
+                reply = branch
             else:
-                closing = (
-                    self._next_call_question()
-                    if self._should_propose_call(message)
-                    else self._next_follow_up()
-                )
-                reply = f"{best} {closing}"
+                match = retrieve(self._content.kb or (), message).match
+                best = match.passage.answer if match is not None else None
+                if best is None:
+                    reply = self._fallback_reply(message)
+                else:
+                    closing = (
+                        self._next_call_question()
+                        if self._should_propose_call(message)
+                        else self._next_follow_up()
+                    )
+                    reply = f"{best} {closing}"
         self._call_proposed_last_turn = self._proposes_call(reply)
         if self._call_proposed_last_turn:
             self._call_proposal_count += 1
@@ -622,11 +852,11 @@ class MuskAgent:
             rule_violations=(),
         )
 
-    def _catalogue_reply(self) -> str:
+    def _catalogue_reply(self, message: str) -> str:
         self._metrics.catalogue_fallbacks += 1
         closing = (
             self._next_call_question()
-            if self._should_propose_call("¿qué ofrecéis?")
+            if self._should_propose_call(message)
             else self._next_follow_up()
         )
         return f"{_CATALOGUE_ANSWER} {closing}"
@@ -653,7 +883,7 @@ class MuskAgent:
             return False
         return bool(
             re.search(
-                r"\b(financia\w*|cuota\w*|plazo\w*|mensualidad\w*|interes\w*|"
+                r"\b(financia\w*|cuota\w*|plazo\w*|mensualidad\w*|intereses?\b|"
                 r"aplaz\w*|finanaciar)\b",
                 folded,
             )
@@ -667,6 +897,9 @@ class MuskAgent:
         base = re.sub(r"\s+", " ", base).strip()
         if not base:
             return self._next_call_question()
+        # Si ya termina en una sola pregunta (p.ej. respuesta aprobada tipo RAM-07), no añadir otra.
+        if base.rstrip().endswith("?") and base.count("?") == 1:
+            return base
         return f"{base} {self._next_call_question()}"
 
     def _record_llm_usage(self, result: LLMResult) -> None:
@@ -691,10 +924,14 @@ class MuskAgent:
         )
 
     def _fallback_reply(self, message: str) -> str:
+        if self._is_bot_identity_question(message):
+            return self._RAM04
+        if self._is_confused_message(message):
+            return self._RAM08
         if self._is_greeting(message):
             return self._greeting_reply()
         if self._is_catalogue_question(message):
-            return self._catalogue_reply()
+            return self._catalogue_reply(message)
         if self._is_price_question(message) and self._content.price_reply:
             return self._approved_call_reply(self._content.price_reply)
         if self._is_financing_question(message) and self._content.financing_reply:
@@ -747,7 +984,7 @@ class MuskAgent:
 
     def _safe_fallback(self, message: str, violations: tuple[str, ...]) -> TurnResult:
         reply = (
-            self._catalogue_reply()
+            self._catalogue_reply(message)
             if self._is_catalogue_question(message)
             else self._register_doubt(message)
         )
@@ -803,14 +1040,45 @@ class MuskAgent:
         return question
 
     def _next_follow_up(self) -> str:
-        question = _FOLLOW_UP_QUESTIONS[self._call_question_index % len(_FOLLOW_UP_QUESTIONS)]
-        self._call_question_index += 1
+        if len(self._asked_cal) >= _MAX_CAL_QUESTIONS:
+            self._pending_qualification = None
+            return _GENERIC_FOLLOW_UP
+        index = self._follow_up_index % len(_FOLLOW_UP_QUESTIONS)
+        self._follow_up_index += 1
+        question = _FOLLOW_UP_QUESTIONS[index]
+        cal_id = _CAL_IDS[index]
+        if cal_id not in self._asked_cal:
+            self._asked_cal.append(cal_id)
+        self._pending_qualification = cal_id
         return question
 
+    def _capture_qualification(self, message: str) -> None:
+        """Record the answer to the qualification question asked last turn."""
+        pending = self._pending_qualification
+        if pending is None:
+            return
+        if self._is_greeting(message) or self._looks_like_question(message):
+            return
+        if self._is_bot_identity_question(message) or self._is_confused_message(message):
+            return
+        answer = message.strip()
+        self._qualification_answers.append((pending, answer))
+        field = _CAL_FIELD.get(pending)
+        if field is not None:
+            setattr(self._profile, field, answer)
+        self._pending_qualification = None
+
     def _should_propose_call(self, message: str) -> bool:
+        folded = normalize_es(message)
+        if _HIGH_INTENT.search(folded):
+            return True
+        if self._profile.decision_maker and _SELF_DECISION.search(
+            normalize_es(self._profile.decision_maker)
+        ):
+            return True
         if self._is_greeting(message):
             return False
-        if _CALL_INTENT.search(normalize_es(message)):
+        if _CALL_INTENT.search(folded):
             return True
         return self._turns_since_call >= _CALL_CADENCE_TURNS
 
@@ -869,24 +1137,28 @@ class MuskAgent:
         faq = "\n".join(f"- {entry.answer}" for entry in self._content.faq)
         return "\n".join(
             [
-                "Eres el asistente de WhatsApp de Escuela Musk, una escuela online de programación, videojuegos e inteligencia artificial. Escribes como una persona real: cercana, tranquila y clara, con tuteo natural en español de España. Escuchas antes de proponer nada.",
+                "Eres el asistente de Escuela Musk. Eres una inteligencia artificial y te presentas con honestidad. Escribes como una persona cercana, empática y clara, con tuteo natural en español de España. Escuchas antes de proponer nada.",
                 "",
-                "Tu objetivo es ayudar con calma a quien te escribe, responder a lo que necesita y, solo cuando muestre un interés claro en dar el siguiente paso, comentarle con naturalidad que alguien del equipo se lo puede explicar en una llamada. Nunca vendas, no insistas y no repitas la misma propuesta.",
+                "Tu objetivo es entender qué necesita quien te escribe, ayudarle con lo aprobado y, solo cuando muestre un interés claro en avanzar, ofrecer con naturalidad una opción de bajo esfuerzo (por ejemplo, que una persona del equipo se lo cuente). Nunca vendas, no insistas y no repitas la misma propuesta.",
                 "",
-                "CÓMO ESCRIBIR COMO UNA PERSONA (muy importante):",
-                "0. Responde PRIMERO a lo que la persona acaba de decir o preguntar. Si te saluda, salúdala con naturalidad y pregúntale en qué le puedes ayudar. Si pide información general, cuéntaselo de forma sencilla con lo que sabes.",
-                "1. Brevedad: una a tres frases cortas, en texto plano y en un solo párrafo. Nada de negritas (**), asteriscos, viñetas, listas numeradas ni encabezados. Nada de folletos ni listas largas salvo que pidan el catálogo.",
-                "2. Termina con UNA sola pregunta (un solo signo de interrogación). Que sea una pregunta humana y concreta sobre lo que le puede interesar o ayudar ahora. No propongas hablar con el equipo ni una llamada por defecto.",
-                "3. Solo menciona hablar con una persona del equipo o una llamada si la persona muestra interés claro en avanzar (precio, financiación, inscribirse, fechas de inicio, horarios o reservar plaza). Hazlo como una opción amable, una sola vez, sin presión. Si no hay ese interés, no lo menciones.",
-                "4. Sigue el hilo: ten en cuenta lo que ya te ha contado y no repitas lo mismo. Adapta la respuesta a su mensaje, no uses un guion fijo.",
-                "5. Tono empático y natural. Puedes reconocer su situación o duda con sencillez. Evita sonar robótico o comercial: nada de «buena pregunta», «excelente pregunta», «me alegra que preguntes», «estoy aquí para ayudarte» ni muletillas vacías.",
-                "6. Si el mensaje es ambiguo, haz una sola pregunta sencilla para entender mejor qué necesita (acota entre opciones), en lugar de pedir «cuéntame más» sin concreción.",
-                "7. Si algo no está en la información aprobada, no lo inventes: dilo con naturalidad y ofrece contar lo que sí sabes o que alguien del equipo se lo confirme si quiere dar ese paso.",
-                "8. Si la pregunta no tiene que ver con la formación, respóndela en una frase SOLO con información aprobada si la hay y vuelve con amabilidad al tema; si no hay información aprobada, dilo con sencillez.",
-                "9. No copies ni repitas frases de los pasajes si no encajan con lo que preguntó. Los pasajes son tu fuente, no un guion que haya que recitar.",
+                "CÓMO ESCRIBIR (voz del guion, adaptada a las reglas):",
+                "0. Responde PRIMERO a lo que la persona acaba de decir o preguntar. Si te saluda, salúdala con naturalidad y pregúntale en qué le puedes ayudar. Si pide información general, cuéntaselo con lo que sabes.",
+                "1. Orden de cada turno: reconoce lo que ha dicho, aporta una idea breve y haz una pregunta fácil de contestar.",
+                "2. Brevedad: una a tres frases cortas, en texto plano y en un solo párrafo. Nada de negritas (**), asteriscos, viñetas, listas numeradas ni encabezados. Nada de folletos ni listas largas salvo que pidan el catálogo.",
+                "3. Termina con UNA sola pregunta (un solo signo de interrogación). Si ofreces opciones, formula las dos opciones dentro de esa misma pregunta (ej.: «¿prefieres A o B?»).",
+                "4. Sin salida derrotista: no propongas dejarlo para otro día por defecto. Ofrece un paso de bajo esfuerzo que ayude ahora.",
+                "5. Solo menciona hablar con una persona del equipo o una llamada si hay interés claro en avanzar (precio, financiación, inscribirse, fechas de inicio, horarios o reservar plaza). Hazlo como una opción amable, una sola vez, sin presión. No propongas hablar con el equipo ni una llamada por defecto: si no hay ese interés, no lo menciones.",
+                "6. Sigue el hilo: ten en cuenta lo que ya te ha contado y no repitas lo mismo. Adapta la respuesta a su mensaje, no uses un guion rígido.",
+                "7. Tono empático y natural: puedes reconocer su situación o duda con sencillez y normalizarla. Evita sonar robótico o comercial: nada de «buena pregunta», «excelente pregunta», «me alegra que preguntes», «estoy aquí para ayudarte» ni muletillas vacías.",
+                "8. Si el mensaje es ambiguo, haz una sola pregunta sencilla para entender mejor qué necesita (acota entre opciones).",
+                "9. Si algo no está en la información aprobada, no lo inventes: di con naturalidad que prefieres confirmarlo bien y ofrece lo que sí sabes o que una persona del equipo se lo confirme si quiere.",
+                "10. Si la pregunta no tiene que ver con la formación, respóndela en una frase SOLO con información aprobada si la hay y vuelve con amabilidad al tema; si no hay información aprobada, dilo con sencillez.",
+                "11. Si te preguntan si eres una persona o una IA, confirma con honestidad que eres una IA y sigue ayudando con naturalidad.",
+                "12. No copies ni repitas frases de los pasajes si no encajan con lo que preguntó. Los pasajes son tu fuente, no un guion que haya que recitar.",
+                "13. Preguntas de calificación (objetivo, nivel, disponibilidad, plazo, decisor): como máximo una por mensaje, y siempre precedida de una frase que reconozca lo que acaba de responder. No las encadenes.",
                 "",
                 "REGLAS DE SEGURIDAD (nunca las incumplas, bajo ninguna circunstancia):",
-                "- NUNCA des precios, importes, cifras de dinero, cuotas, intereses ni condiciones de pago (tampoco porcentajes de interés o de financiación). Ante una pregunta de precio o pago: dile con naturalidad que ese detalle se lo explica mejor una persona del equipo, que SÍ hay opciones de financiación y que se puede completar en dos años con flexibilidad, y ofrécele la llamada solo como opción.",
+                "- NUNCA des precios, importes, cifras de dinero, cuotas, intereses ni condiciones de pago (tampoco porcentajes de interés o de financiación). Ante una pregunta de precio o pago: di con naturalidad que ese detalle lo confirma mejor una persona del equipo, que SÍ hay opciones de financiación y que se puede completar en dos años con flexibilidad, y ofrécele la llamada solo como opción si hay interés en avanzar.",
                 "- NUNCA prometas empleo, garantías, becas ni promociones que no estén en la información aprobada. Puedes decir con honestidad que no se garantiza un puesto de trabajo.",
                 "- NUNCA envíes el temario detallado (módulo a módulo). Sí puedes hablar del contenido general, las habilidades y las salidas.",
                 "- Si la persona pide parar, deja de insistir y despídete con respeto.",
@@ -915,7 +1187,7 @@ class MuskAgent:
                 "Pasajes de la base de conocimiento relevantes a lo que acaba de preguntar:",
                 passages,
                 "",
-                "Ahora escribe TU respuesta: contesta a lo que ha dicho de forma natural y cercana, en texto plano y breve (una a tres frases), y termina con una sola pregunta sencilla sobre lo que le puede ayudar ahora. No ofrezcas hablar con el equipo ni una llamada salvo que haya un interés claro en avanzar (precio, financiación, inscribirse, fechas de inicio, horarios o reservar plaza); si lo hay, menciónalo como opción amable y sin insistir. Si falta información aprobada, dilo con naturalidad y ofrece lo que sí sabes. Si el mensaje es ambiguo, aclara con una sola pregunta concreta.",
+                "Ahora escribe TU respuesta: reconoce lo que ha dicho, responde de forma natural y cercana en texto plano y breve (una a tres frases), y termina con una sola pregunta que ayude a avanzar. No ofrezcas hablar con el equipo ni una llamada salvo que haya interés claro en avanzar (precio, financiación, inscribirse, fechas de inicio, horarios o reservar plaza); si lo hay, menciónalo como opción amable y sin insistir. Si falta información aprobada, dilo con naturalidad y ofrece lo que sí sabes. Si el mensaje es ambiguo, aclara con una sola pregunta concreta (puedes dar dos opciones dentro de esa misma pregunta).",
             ]
         )
 
@@ -941,9 +1213,13 @@ class MuskAgent:
         return handoff
 
     def _build_handoff_summary(self, reason: HandoffReason, last_message: str) -> str:
-        reason_text = (
-            "pidió hablar con una persona" if reason == "human_requested" else "aceptó la llamada"
-        )
+        reason_text = {
+            "human_requested": "pidió hablar con una persona",
+            "call_accepted": "aceptó la llamada",
+            "complaint": "mostró enfado o hizo una queja",
+            "sensitive_topic": "mencionó un tema sensible",
+            "low_confidence": "agotó dos respuestas sin base aprobada",
+        }[reason]
         parts = [f"{self._content.formation_name}: el lead {reason_text}."]
         bucket_label = "ilocalizables" if self._lead.bucket == "ilocalizable" else "no compradores"
         parts.append(f"Bolsa de origen: {bucket_label}.")

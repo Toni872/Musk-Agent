@@ -34,7 +34,7 @@ Dos reglas de uso:
 | Regla 5 | Regla que obliga a registrar la duda y ofrecer contacto humano cuando no hay respuesta aprobada | `doubt` | escalado genérico |
 | Tema prohibido | Asunto que el agente nunca responde con contenido (precio, condiciones de pago, fechas, horas, ubicación, becas…) y que siempre deriva | `FORBIDDEN_TOPIC_PATTERNS` | tema sensible, restricción |
 | Duda registrada | Pregunta del lead sin respuesta aprobada, anotada para el equipo humano | `registered_doubt`, `doubt` | incidencia, consulta |
-| Derivación | Paso de la conversación a una persona de MUSK. Solo se dispara si el lead pide hablar con alguien o acepta una llamada | `handoff` | escalado, transferencia, traspaso |
+| Derivación | Paso de la conversación a una persona de MUSK. Confirmada si el lead pide hablar con alguien o acepta una llamada; propuestas pendientes de firma: queja/enfado, tema sensible y dos respuestas sin chunk | `handoff` | escalado, transferencia, traspaso |
 | Motivo de derivación | Causa concreta de la derivación: petición de humano o llamada aceptada | `human_requested`, `call_accepted` | tipo de escalado |
 | Parada | El lead pide no continuar. Se detiene el seguimiento y se registra | `stop`, `is_stopped` | baja, baja voluntaria, opt-out |
 | Aviso a Laura | Notificación simulada al comercial con contacto, bolsa y resumen | `HandoffOut`, `recipient` | alerta, notificación push |

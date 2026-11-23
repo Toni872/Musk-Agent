@@ -34,7 +34,7 @@ Verificación: `uv run pytest` (272 tests), `uv run mypy app` y `uv run ruff che
 | Reglas duras 1-11 de `AGENTS.md` | Codificadas en `app/rules.py` y verificadas por tests |
 | Sin LLM | Modo determinista: solo pasajes aprobados que superan umbrales; el resto escala a la regla 5 |
 | Contenido de la formación | Cinco formaciones presentadas a nivel general. Perfil único en `app/content.py`, **copy pendiente de firma de MUSK** |
-| Derivación a humano | Disparadores deterministas: el lead pide hablar con una persona, da su teléfono o acepta una llamada ya propuesta |
+| Derivación a humano | Confirmada: el lead pide hablar con una persona, da su teléfono o acepta una llamada ya propuesta. Propuesta pendiente de firma: queja/enfado, tema sensible, dos respuestas sin chunk y alta intención (llamada prioritaria) |
 | Registro | Registros de conversación, dudas y resultado + vista de supervisión básica en la UI |
 | Aviso al equipo | Simulado: destinataria configurada (Laura), sin envío real, con contacto y bolsa de origen |
 

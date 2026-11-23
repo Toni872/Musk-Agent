@@ -18,6 +18,11 @@ tono más humano y cercano, con formulaciones variadas y sin perífrasis interna
 Ese copy sigue pendiente de firma de MUSK (regla 11), como el resto del copy
 unificado; los apartados 5 y 7 reflejan el texto aplicado.
 
+Actualización (22 de noviembre de 2026): el bloque APE/RAM/CAL/OBJ/CIE del guion
+RAG y la derivación ampliada están recogidos para firma en
+`docs/cliente/aprobacion-nicolas.md#4-firma-del-guion-rag-22-de-noviembre-de-2026`.
+No cambian las confirmaciones del apartado 10.
+
 Relacionado: `app/content.py` (perfil único con copy unificado pendiente de firma
 de MUSK), `AGENTS.md` ("Decisiones abiertas"),
 `docs/operacion/decisiones-operativas-nicolas.md` (seguimiento, llamada, aviso y datos del

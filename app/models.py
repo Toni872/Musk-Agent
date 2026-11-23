@@ -33,6 +33,17 @@ class SessionCreate(BaseModel):
     lead: LeadIn | None = None
 
 
+class LeadProfileOut(BaseModel):
+    emotional_state: Literal["positive", "neutral", "negative"] | None = None
+    objective: str | None = None
+    level: str | None = None
+    availability: str | None = None
+    deadline: str | None = None
+    decision_maker: str | None = None
+    name: str | None = None
+    no_contact: bool = False
+
+
 class HandoffOut(BaseModel):
     reason: str
     lead_id: str
@@ -82,6 +93,7 @@ class SessionStateOut(BaseModel):
     qualification_answers: list[QualificationOut]
     handoff: HandoffOut | None = None
     metrics: dict[str, int | float | bool] = Field(default_factory=dict)
+    profile: LeadProfileOut | None = None
 
 
 class ReportMessage(BaseModel):
@@ -110,3 +122,4 @@ class ReportPayload(BaseModel):
     doubts: list[str] = Field(default_factory=list)
     handoff: HandoffOut | None = None
     qualification_answers: list[ReportQualification] = Field(default_factory=list)
+    profile: LeadProfileOut | None = None

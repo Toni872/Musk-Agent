@@ -7,6 +7,8 @@ amounts, financing conditions, syllabus detail, promotions or job promises).
 
 Source of truth: repository AGENTS.md (rules 1-11, confirmed by Nicolas).
 Reply templates are lead-facing strings: Spanish (es-ES), tuteo.
+Borrador alineado con la guía de voz del guion RAG; pendiente de revisión/firma de MUSK
+(regla 11) antes de considerarse copy aprobado.
 Trigger patterns are tested against folded text (lowercase, accents stripped),
 so they must be written without accented characters.
 """
@@ -99,7 +101,7 @@ def _rx(pattern: str) -> Pattern[str]:
 
 # Rule 7: lead asks to stop -> stop follow-up and register "no continuar".
 STOP_TRIGGER = _rx(
-    r"\b(?:no me escrib(?:as|ais|is)(?: mas)?|no me (?:mand(?:es|ais|eis)|envi(?:es|eis|ais)) mas|no me llam(?:es|eis|ais)(?: mas)?|no me volv(?:as|ais|is) a (?:escribir|contactar|molestar)|no vuelvas a (?:escribir|contactar)me|(?:deja|para) de escribir(?:me|te|le|nos)?|deja de contactarme|no me contact(?:es|eis|ais)(?: mas)?|no quiero seguir|no deseo seguir|no quiero que me (?:escrib(?:as|ais|is)|contact(?:es|eis|ais)|llam(?:es|eis|ais|en)|molest(?:es|eis|ais))|no quiero(?: recibir)? mas mensajes|no me interesa seguir|no continuar|baja de la lista|para el seguimiento|(?:quita|borra|elimina)me de (?:la|tu) lista|(?:quiero )?darme de baja|date de baja|no me molest(?:es|eis|ais) mas|dejame en paz)\b"
+    r"\b(?:no me escrib(?:as|ais|is)(?: mas)?|no me (?:mand(?:es|ais|eis)|envi(?:es|eis|ais)) mas|no me llam(?:es|eis|ais)(?: mas)?|no me volv(?:as|ais|is) a (?:escribir|contactar|molestar)|no vuelvas a (?:escribir|contactar)me|(?:deja|para) de escribir(?:me|te|le|nos)?|deja de contactarme|no me contact(?:es|eis|ais)(?: mas)?|no quiero seguir|no deseo seguir|no quiero que me (?:escrib(?:as|ais|is)|contact(?:es|eis|ais)|llam(?:es|eis|ais|en)|molest(?:es|eis|ais))|no quiero(?: recibir)? mas mensajes|no me interesa\b|no me interesa seguir|no continuar|baja de la lista|para el seguimiento|(?:quita|borra|elimina)me de (?:la|tu) lista|(?:quiero )?darme de baja|date de baja|no me molest(?:es|eis|ais) mas|dejame en paz)\b"
 )
 
 HANDOFF_TRIGGERS: dict[str, Pattern[str]] = {
@@ -110,6 +112,23 @@ HANDOFF_TRIGGERS: dict[str, Pattern[str]] = {
     # Rule 9 (confirmed): the lead accepts or agrees to a call.
     "callAccepted": _rx(
         r"\b(acepto|aceptamos|de acuerdo|perfecto|genial|vale)\b[^.?!]{0,60}\bllamad|\b(si|sí)[,.]? ?(me )?(va|viene) bien\b|\bme (va|viene) bien\b|\bcuando (querais|puedais|puedas|os venga bien|te venga bien)\b|\bque me llam(?:e|es|en|eis|ais)\b|\b(?:podeis|puedes|podriais|podrias|puede) llamar(?:me|nos)?\b|\bacuerd\w* (la|una) llamada\b|\bpara (la|una) llamada\b|\bllamad?me\b"
+    ),
+}
+
+# Guion RAG: escalados adicionales propuestos por Script9. No sustituyen a las
+# reglas confirmadas (9 y 10): solo derivan cuando el tono o el tema lo exige.
+ESCALATION_TRIGGERS: dict[str, Pattern[str]] = {
+    "complaint": _rx(
+        r"\b(me est[áa]s molestando|est[áa]s molestando|dejad de molestar|deja de molestar|"
+        r"enfadad[oa]s?|enfadado|irritad[oa]s?|hostil|me parece mal|no es forma de|"
+        r"as[íi] no|vergonzoso|queja|quejarse)\b"
+    ),
+    "sensitiveTopic": _rx(
+        r"\b(problemas? econ[óo]micos?|situaci[óo]n econ[óo]mica|no tengo dinero|sin dinero|"
+        r"no puedo pagar|no me llega|no puedo permitirmelo|sin trabajo|perdi (?:mi )?empleo|"
+        r"estar en paro|desemplead[oa]|enfermedad|salud mental|ansiedad|depresi[óo]n|"
+        r"estoy deprimid[oa]|problemas? emocionales?|desbordad[oa]|"
+        r"problemas? de salud|abogado|legal|juicio|denuncia|deudas?|embargo)\b"
     ),
 }
 
@@ -320,16 +339,18 @@ def guard_reply(reply: str) -> GuardResult:
 # ---------------------------------------------------------------------------
 
 REPLY_TEMPLATES: dict[str, str] = {
-    # Rule 7: stop acknowledgement. The "no continuar" label is registered
-    # internally (registered_no_continuar), never told to the lead.
-    "stop": "De acuerdo, respeto tu decisión y no te escribo más. Gracias por tu tiempo.",
-    # Rule 9 (confirmed trigger: lead asks for a person).
-    "humanRequest": "Claro, te pongo en contacto con una persona del equipo. ¿Me dejas tu teléfono o me dices qué momento te viene mejor para que te contacten?",
-    # Rule 9 (confirmed trigger: lead accepts/agrees to a call).
-    "callAccepted": "Genial, una persona del equipo se pondrá en contacto contigo para concretar la llamada. Gracias.",
-    # Safety fallback when the model produced nothing usable: register the doubt
-    # and propose a human (rule 5), never invent an answer.
-    "doubt": "Prefiero que te lo confirme una persona del equipo para darte una respuesta segura. ¿Te viene bien que te contacten?",
+    # RAM-06 (guion): rechazo claro / parada. "no continuar" se registra internamente.
+    "stop": "Entendido, gracias por decírmelo con claridad 🙂 Si más adelante te surge, aquí estaré. ¡Que tengas una gran semana!",
+    # CIE-04 (guion): derivación a persona, con aviso de finalidad.
+    "humanRequest": "Perfecto, te paso con alguien del equipo. Solo necesito tu nombre y un medio de contacto, que usaremos únicamente para esto. ¿Me los dejas?",
+    # Aceptación/acuerdo de llamada (cierre cálido, regla 9).
+    "callAccepted": "¡Genial! 😊 Una persona del equipo se pondrá en contacto contigo para concretarlo. ¿Hay algo más en lo que pueda ayudarte ahora?",
+    # Regla 5 / sin dato aprobado: confirmar con humano sin inventar.
+    "doubt": "Eso prefiero confirmártelo bien para no decirte nada incorrecto. ¿Te parece si lo revisa una persona del equipo contigo?",
+    # Derivación ampliada del guion: queja, tema sensible y dos respuestas débiles.
+    "complaint": "Lo siento, no era mi intención molestarte. No voy a insistir: prefiero que una persona del equipo te atienda directamente. ¿Te parece si te paso con alguien ahora?",
+    "sensitiveTopic": "Siento que estés pasando por eso. No quiero darte consejos sobre algo que no me compete: una persona del equipo puede escucharte mejor. ¿Te parece si te pongo con alguien?",
+    "lowConfidence": "Prefiero que te lo confirme una persona antes de decirte algo incorrecto. ¿Te parece si te paso con alguien del equipo?",
 }
 
 

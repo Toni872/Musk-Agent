@@ -155,9 +155,10 @@ def test_extract_spanish_phone_requires_cue_or_whole_number() -> None:
 
 
 def test_reply_templates_exist_and_are_lead_facing() -> None:
-    assert "respeto tu decisión" in build_reply("stop")
-    assert "persona" in build_reply("humanRequest")
-    assert "llamada" in build_reply("callAccepted")
+    stop = build_reply("stop")
+    assert "respeto tu decisión" in stop or "Entendido" in stop
+    assert "equipo" in build_reply("humanRequest")
+    assert "llamada" in build_reply("callAccepted") or "contacto" in build_reply("callAccepted")
     assert "persona del equipo" in build_reply("doubt")
 
 

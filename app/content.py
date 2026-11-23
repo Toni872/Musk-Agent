@@ -107,7 +107,12 @@ APPROVED_CONTENT: ApprovedContent = ApprovedContent(
     ),
     methodology="Clases en directo, tutorías y proyectos guiados, con acompañamiento durante todo el programa.",
     company_presentation="Escuela Musk es la escuela de formación tecnológica que imparte esta formación, con un método práctico y acompañado.",
-    price_reply="Ese detalle prefiero que te lo explique una persona del equipo. Sí hay opciones de financiación y puedes completarla en dos años con flexibilidad.",
+    # RAM-07 adaptado (reglas 1,3): sin cifras/⟦DAT⟧; respuesta aprobada + paso seguro.
+    price_reply=(
+        "Buena pregunta, voy a lo concreto: ese detalle prefiero confirmártelo bien con una persona del equipo. "
+        "Sí hay opciones de financiación y puedes completarla en dos años con flexibilidad. "
+        "¿Qué te gustaría conseguir con la formación?"
+    ),
     financing_reply="Sí, hay opciones de financiación y puedes completarla en dos años con flexibilidad.",
     # Simulated notification destination only; no WhatsApp message is sent.
     handoff_recipient="Laura",
@@ -316,5 +321,11 @@ APPROVED_CONTENT: ApprovedContent = ApprovedContent(
     kb=KB_PASSAGES,
     # The lead already interacted with MUSK, so the opening acknowledges that
     # ("retomo el contacto") instead of pretending this is a cold message.
-    initial_message="Hola, soy el asistente de Escuela Musk. Te escribo por la formación, sin prisa: si no es buen momento, me lo dices y lo vemos otro día. ¿Cómo te va?",
+    # APE-01 (guion RAG): apertura con transparencia de IA, beneficio y pregunta humana.
+    # Borrador pendiente de revisión/firma de MUSK (regla 11).
+    initial_message=(
+        "¡Buenas! 😊 Soy el asistente de Escuela Musk y, para que lo sepas desde el principio, soy una IA. "
+        "Te escribo por la formación: me encantaría ayudarte a ver si es lo que necesitas. "
+        "¿Cómo llevas la semana?"
+    ),
 )

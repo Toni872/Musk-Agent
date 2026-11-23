@@ -23,6 +23,7 @@ docs/
 | `producto/matriz-validacion-cursos.md` | Validación de contenido por curso; origen de `app/content.py` |
 | `producto/escuela-musk-base-conocimiento.md` | Base de conocimiento de la escuela; fuente de los 35 pasajes de `app/kb.py` |
 | `producto/guia-voz-agente.md` | Gu�a de voz y contrato de salida del agente (borrador, pendiente de firma de MUSK) |
+| `producto/adaptacion-guion-rag.md` | Adaptaci�n del guion RAG (Script9 v1.0) al MVP: matriz compliant por flujo, conflictos y plan por fases (borrador) |
 | `producto/glosario-dominio.md` | Vocabulario can�nico: negocio, motor conversacional, m�tricas y proceso |
 | `producto/nfr-piloto.md` | Requisitos no funcionales del piloto: rendimiento, seguridad, privacidad, coste |
 
@@ -31,7 +32,7 @@ docs/
 | Fichero | Contenido |
 |---|---|
 | `cliente/pedido-nicolas.md` | Pedido de contenido a Nicolás; qué falta aprobar |
-| `cliente/aprobacion-nicolas.md` | Resumen de lo que necesita firma de Nicolás |
+| `cliente/aprobacion-nicolas.md` | Resumen de lo que necesita firma de Nicolás, incluido el bloque del guion RAG (§4) |
 | `cliente/conversaciones-tipo-nicolas.md` | Diez conversaciones tipo con transcripción real para validar con MUSK |
 | `cliente/guia-comercial.md` | Guía de uso para el comercial (handoff y registro) |
 | `cliente/gamma-preguntas-musk.md` | Batería de preguntas para probar el agente (demo) |

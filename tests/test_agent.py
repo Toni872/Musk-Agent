@@ -7,6 +7,8 @@ Miguel's after-every-question call-steering rule.
 
 import re
 
+import pytest
+
 from app.agent import LeadContact, MuskAgent
 from app.content import APPROVED_CONTENT
 from app.kb import KB_PASSAGES
@@ -115,6 +117,7 @@ async def test_handoff_fires_human_requested() -> None:
     assert result.handoff is not None
     assert result.handoff.reason == "human_requested"
     assert result.handoff.recipient == "Laura"
+    assert result.reply.startswith("Perfecto, te paso con alguien del equipo.")
 
 
 async def test_handoff_fires_call_accepted_on_phone() -> None:
@@ -294,11 +297,155 @@ async def test_seeds_the_opening_into_the_thread() -> None:
     provider = MockProvider("Bien, ¿y qué te gustaría saber?")
     agent = MuskAgent(content=APPROVED_CONTENT, provider=provider, lead=LEAD)
     opening = agent.opening()
-    await agent.run_turn("bien")
+    await agent.run_turn("¿qué me puedes contar de la formación?")
 
     messages = provider.calls[0].messages if provider.calls else ()
     assert any(m.role == "assistant" and m.content == opening for m in messages)
-    assert any(m.role == "user" and m.content == "bien" for m in messages)
+    assert any(m.role == "user" and m.content == "¿qué me puedes contar de la formación?" for m in messages)
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("es caro", "Tiene sentido que mires bien el precio"),
+        ("no tengo tiempo", "Te entiendo, el tiempo es lo más escaso"),
+        ("lo tengo que pensar", "Por supuesto, conviene pensarlo"),
+        ("es de fiar", "Haces muy bien en preguntarlo"),
+        ("ya se del tema", "¡Genial, entonces partes con ventaja!"),
+        ("no se si es para mi", "Es una duda muy normal"),
+        ("lo hablo con mi pareja", "Claro, es mejor decidirlo en equipo"),
+        ("tiene salida laboral", "Prefiero ser honesto contigo"),
+    ],
+)
+async def test_obj_branches_use_guion_copy(message: str, expected: str) -> None:
+    agent = MuskAgent(content=APPROVED_CONTENT, provider=None, lead=LEAD)
+
+    result = await agent.run_turn(message)
+
+    assert result.reply.startswith(expected)
+    assert result.reply.count("?") <= 1
+
+
+async def test_obj01_uses_approved_financing_without_amounts() -> None:
+    agent = MuskAgent(content=APPROVED_CONTENT, provider=None, lead=LEAD)
+
+    result = await agent.run_turn("es caro")
+
+    assert "Sí hay opciones de financiación" in result.reply
+    assert "dos años con flexibilidad" in result.reply
+    assert not re.search(r"\d+(?:[.,]\d+)?\s*(?:€|euros?|%)", result.reply)
+    assert guard_reply(result.reply).ok
+
+
+async def test_obj04_uses_approved_company_information() -> None:
+    agent = MuskAgent(content=APPROVED_CONTENT, provider=None, lead=LEAD)
+
+    result = await agent.run_turn("es de fiar")
+
+    assert "Escuela Musk es la escuela de formación tecnológica" in result.reply
+    assert "Clases en directo, tutorías y proyectos guiados" in result.reply
+    assert "alguien del equipo" in result.reply
+    assert guard_reply(result.reply).ok
+
+
+async def test_obj08_states_only_confirmed_outcomes() -> None:
+    agent = MuskAgent(content=APPROVED_CONTENT, provider=None, lead=LEAD)
+
+    result = await agent.run_turn("tiene salida laboral")
+
+    assert "portafolio de proyectos propios" in result.reply
+    assert "no garantizamos un puesto de trabajo" in result.reply
+    assert guard_reply(result.reply).ok
+
+
+async def test_ram01_positive_state_uses_guion_copy() -> None:
+    provider = MockProvider("No debería llamarse.")
+    agent = MuskAgent(content=APPROVED_CONTENT, provider=provider, lead=LEAD)
+
+    result = await agent.run_turn("bien")
+
+    assert result.reply.startswith("¡Qué bien, me alegro! 😊")
+    assert result.reply.count("?") == 1
+    assert "¿qué te gustaría conseguir con ella?" in result.reply
+    assert provider.calls == []
+
+
+async def test_cie01_interest_uses_two_option_close() -> None:
+    agent = MuskAgent(content=APPROVED_CONTENT, provider=None, lead=LEAD)
+
+    result = await agent.run_turn("me interesa")
+
+    assert result.reply == (
+        "Por lo que me cuentas, creo que esto puede encajarte. ¿Prefieres que te "
+        "envíe toda la información por aquí o que alguien del equipo te llame unos minutos?"
+    )
+    assert result.reply.count("?") == 1
+
+
+async def test_cie02_next_step_uses_guion_copy() -> None:
+    agent = MuskAgent(content=APPROVED_CONTENT, provider=None, lead=LEAD)
+
+    result = await agent.run_turn("siguiente paso")
+
+    assert result.reply == (
+        "Si te parece, el siguiente paso es que una persona del equipo te lo cuente "
+        "con calma. ¿Lo hacemos hoy o prefieres que te deje el resumen y lo miramos mañana?"
+    )
+    assert result.reply.count("?") == 1
+
+
+async def test_cie03_channel_close_uses_guion_copy() -> None:
+    agent = MuskAgent(content=APPROVED_CONTENT, provider=None, lead=LEAD)
+
+    result = await agent.run_turn("resumen")
+
+    assert result.reply == (
+        "Te dejo lo importante en un mensaje corto y, si te surge cualquier duda, "
+        "me escribes. ¿Te lo mando por aquí o por correo?"
+    )
+
+
+async def test_high_intent_offers_a_call_immediately() -> None:
+    agent = MuskAgent(content=APPROVED_CONTENT, provider=None, lead=LEAD)
+
+    result = await agent.run_turn(
+        "¿qué formación ofrecéis? Quiero empezar cuanto antes y lo decido yo"
+    )
+
+    assert "¿Prefieres que te envíe toda la información" in result.reply
+    assert "alguien del equipo te llame unos minutos" in result.reply
+
+
+@pytest.mark.parametrize(
+    ("message", "reason", "expected"),
+    [
+        ("me estás molestando", "complaint", "Lo siento, no era mi intención molestarte"),
+        ("tengo problemas económicos", "sensitive_topic", "Siento que estés pasando por eso"),
+        ("no puedo pagar", "sensitive_topic", "Siento que estés pasando por eso"),
+        ("estoy deprimido", "sensitive_topic", "Siento que estés pasando por eso"),
+    ],
+)
+async def test_escalation_branches_handoff(message: str, reason: str, expected: str) -> None:
+    agent = MuskAgent(content=APPROVED_CONTENT, provider=None, lead=LEAD)
+
+    result = await agent.run_turn(message)
+
+    assert result.action == "handoff"
+    assert result.handoff is not None
+    assert result.handoff.reason == reason
+    assert result.reply.startswith(expected)
+
+
+async def test_two_unanswered_questions_escalate_to_a_person() -> None:
+    agent = MuskAgent(content=APPROVED_CONTENT, provider=None, lead=LEAD)
+
+    first = await agent.run_turn("¿tenéis wifi en clase?")
+    second = await agent.run_turn("¿me dais una bicicleta?")
+
+    assert first.reply == build_reply("doubt")
+    assert second.action == "handoff"
+    assert second.handoff is not None
+    assert second.handoff.reason == "low_confidence"
 
 
 async def test_deterministic_never_echoes_a_weakly_matched_passage() -> None:
@@ -427,7 +574,7 @@ async def test_proposes_the_call_as_soon_as_the_lead_asks_about_financing() -> N
     agent = MuskAgent(content=APPROVED_CONTENT, provider=provider, lead=LEAD)
     result = await agent.run_turn("¿cómo se financia?")
 
-    assert re.search(r"llamada", result.reply)
+    assert re.search(r"llam|contact", result.reply)
     assert result.reply.count("?") == 1
 
 

@@ -25,7 +25,9 @@ En el aviso copiado o en el PDF encontrarás:
 1. Abrir http://127.0.0.1:4173 o la URL del piloto.
 2. Conversar con el lead tal como llegue por WhatsApp (copiar mensajes).
 3. Cuando haya handoff, pulsar "Copiar aviso" y pegarlo por el canal que corresponda.
-4. También puedes "Descargar informe" (PDF, se descarga directamente sin diálogo de impresión) o "Descargar JSON" para archivar la sesión.
+4. También puedes "Descargar informe" (PDF con secciones numeradas, fichas claras y barras de color: morado para el lead, lima para el agente, magenta para avisos) o "Descargar JSON" para archivar la sesión.
+5. Los emoji del chat no aparecen en el PDF: se sustituyen por texto sin adornos para evitar cuadros de carácter missing.
+
 
 ## Reglas a tener en cuenta
 - **Nunca precios ni importes.** El agente ya los bloquea, pero conviene mantener el tono.

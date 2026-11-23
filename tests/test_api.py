@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import re
-
 from fastapi.testclient import TestClient
 
 from app.auth import load_basic_auth_from_env
@@ -170,7 +168,6 @@ def test_chat_price_question_returns_approved_reply_without_doubt() -> None:
     assert "persona del equipo" in body["reply"]
     assert "opciones de financiación" in body["reply"]
     assert "dos años" in body["reply"]
-    assert re.search(r"llam", body["reply"])
     assert body["reply"].count("?") == 1
     assert body["registered_doubts"] == []
 
@@ -225,6 +222,14 @@ def test_session_state_after_turn_reports_records_and_doubts() -> None:
     assert len(body["records"]) > 0
     assert body["turn_count"] >= 1
     assert {record["kind"] for record in body["records"]}
+
+
+def test_session_state_includes_lead_profile() -> None:
+    with _client() as client:
+        session_id = _open_session(client)
+        body = client.get("/session/state", headers=_headers(session_id)).json()
+    assert "profile" in body
+    assert body["profile"]["no_contact"] is False
 
 
 def test_report_pdf_endpoint_returns_a_pdf() -> None:

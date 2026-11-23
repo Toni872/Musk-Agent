@@ -131,6 +131,7 @@ const state = {
   turnCount: 0,
   handoff: null,
   qualificationAnswers: [],
+  profile: null,
 };
 
 let busy = false;
@@ -175,6 +176,7 @@ function applyServerState(data) {
     questionId: item.question_id,
     answer: item.answer,
   }));
+  state.profile = data.profile || null;
 }
 
 // ------------------------------------------------------------ turn formatting
@@ -369,6 +371,7 @@ function exportJson() {
     pendingDecisions: state.pendingDecisions,
     handoff: state.handoff,
     qualificationAnswers: state.qualificationAnswers,
+    profile: state.profile,
   };
   const blob = new Blob([JSON.stringify(payload, null, 2)], {
     type: "application/json;charset=utf-8",
@@ -394,6 +397,7 @@ async function exportPdf() {
       question_id: item.questionId,
       answer: item.answer,
     })),
+    profile: state.profile,
   };
   try {
     const response = await fetch("/report.pdf", {
